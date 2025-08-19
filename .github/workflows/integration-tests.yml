@@ -1,0 +1,213 @@
+name: Integration Tests
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+jobs:
+  integration-test:
+    runs-on: ubuntu-latest
+    
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: auction_db
+          POSTGRES_USER: auction_user
+          POSTGRES_PASSWORD: auction_pass
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+
+      pubsub-emulator:
+        image: gcr.io/google.com/cloudsdktool/cloud-sdk:latest
+        env:
+          PUBSUB_EMULATOR_HOST: 0.0.0.0:8085
+        options: >-
+          --health-cmd "curl -f http://localhost:8085 || exit 1"
+          --health-interval 30s
+          --health-timeout 10s
+          --health-retries 3
+        ports:
+          - 8085:8085
+        # Start the pub/sub emulator
+        cmd: >
+          sh -c "gcloud beta emulators pubsub start --host-port=0.0.0.0:8085 --project=auction-local"
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: '1.21'
+        cache: true
+
+    - name: Download dependencies
+      run: go mod download
+
+    - name: Initialize database
+      run: |
+        export PGPASSWORD=auction_pass
+        psql -h localhost -U auction_user -d auction_db -f docker/init.sql
+      env:
+        PGPASSWORD: auction_pass
+
+    - name: Wait for services to be ready
+      run: |
+        # Wait for postgres
+        for i in {1..30}; do
+          if pg_isready -h localhost -p 5432 -U auction_user; then
+            echo "PostgreSQL is ready"
+            break
+          fi
+          echo "Waiting for PostgreSQL..."
+          sleep 2
+        done
+
+        # Wait for redis
+        for i in {1..30}; do
+          if redis-cli -h localhost -p 6379 ping; then
+            echo "Redis is ready"
+            break
+          fi
+          echo "Waiting for Redis..."
+          sleep 2
+        done
+
+        # Wait for pub/sub emulator
+        sleep 10
+        echo "Services should be ready"
+
+    - name: Build services
+      run: |
+        go build -o bin/auction-service services/auction/main.go
+        go build -o bin/bid-service services/bid/main.go
+        go build -o bin/gateway services/gateway/main.go
+
+    - name: Start Auction Service
+      run: |
+        ./bin/auction-service &
+        echo $! > auction-service.pid
+      env:
+        DB_HOST: localhost
+        DB_PORT: 5432
+        DB_USER: auction_user
+        DB_PASSWORD: auction_pass
+        DB_NAME: auction_db
+        REDIS_HOST: localhost:6379
+        PUBSUB_EMULATOR_HOST: localhost:8085
+        GOOGLE_CLOUD_PROJECT: auction-local
+
+    - name: Start Bid Service
+      run: |
+        ./bin/bid-service &
+        echo $! > bid-service.pid
+      env:
+        DB_HOST: localhost
+        DB_PORT: 5432
+        DB_USER: auction_user
+        DB_PASSWORD: auction_pass
+        DB_NAME: auction_db
+        REDIS_HOST: localhost:6379
+        PUBSUB_EMULATOR_HOST: localhost:8085
+        GOOGLE_CLOUD_PROJECT: auction-local
+
+    - name: Start Gateway
+      run: |
+        ./bin/gateway &
+        echo $! > gateway.pid
+      env:
+        AUCTION_SERVICE_URL: http://localhost:8081
+        BID_SERVICE_URL: http://localhost:8082
+
+    - name: Wait for services to start
+      run: |
+        sleep 15
+        
+        # Check service health
+        for service in "localhost:8080/health" "localhost:8081/health" "localhost:8082/health"; do
+          for i in {1..30}; do
+            if curl -f http://$service; then
+              echo "Service $service is healthy"
+              break
+            fi
+            echo "Waiting for $service..."
+            sleep 2
+          done
+        done
+
+    - name: Run integration tests
+      run: |
+        chmod +x scripts/test-api.sh
+        ./scripts/test-api.sh
+      env:
+        BASE_URL: http://localhost:8080/api/v1
+
+    - name: Run custom API tests
+      run: |
+        # Test auction creation
+        AUCTION_ID=$(curl -s -X POST "http://localhost:8080/api/v1/auctions" \
+          -H "Content-Type: application/json" \
+          -d '{
+            "title": "CI Test Auction",
+            "description": "Integration test auction",
+            "start_time": "'$(date -u -d '+1 minute' +%Y-%m-%dT%H:%M:%SZ)'",
+            "end_time": "'$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)'",
+            "min_bid": "100.00"
+          }' | jq -r '.id')
+        
+        echo "Created auction: $AUCTION_ID"
+        
+        # Set auction to active
+        curl -s -X PUT "http://localhost:8080/api/v1/auctions/$AUCTION_ID/status" \
+          -H "Content-Type: application/json" \
+          -d '{"status": "active"}'
+        
+        # Test bid placement
+        IDEMPOTENCY_KEY=$(uuidgen)
+        BID_RESPONSE=$(curl -s -X POST "http://localhost:8080/api/v1/auctions/$AUCTION_ID/bids" \
+          -H "Content-Type: application/json" \
+          -d '{
+            "idempotency_key": "'$IDEMPOTENCY_KEY'",
+            "user_id": "550e8400-e29b-41d4-a716-446655440000",
+            "amount": "150.00"
+          }')
+        
+        echo "Bid response: $BID_RESPONSE"
+        
+        # Verify bid was placed
+        if echo "$BID_RESPONSE" | jq -e '.amount == "150.00"' > /dev/null; then
+          echo "✅ Integration test passed"
+        else
+          echo "❌ Integration test failed"
+          exit 1
+        fi
+
+    - name: Clean up processes
+      if: always()
+      run: |
+        # Kill services
+        if [ -f gateway.pid ]; then kill $(cat gateway.pid) || true; fi
+        if [ -f bid-service.pid ]; then kill $(cat bid-service.pid) || true; fi
+        if [ -f auction-service.pid ]; then kill $(cat auction-service.pid) || true; fi
+        
+        # Clean up any remaining processes
+        pkill -f "auction-service\|bid-service\|gateway" || true

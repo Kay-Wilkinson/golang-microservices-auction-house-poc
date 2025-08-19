@@ -1,0 +1,88 @@
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: auction_db
+      POSTGRES_USER: auction_user
+      POSTGRES_PASSWORD: auction_pass
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/init.sql:/docker-entrypoint-initdb.d/init.sql
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+
+  pubsub-emulator:
+    image: gcr.io/google.com/cloudsdktool/cloud-sdk:latest
+    ports:
+      - "8085:8085"
+    command: >
+      sh -c "gcloud beta emulators pubsub start --host-port=0.0.0.0:8085 --project=auction-local"
+    environment:
+      - PUBSUB_EMULATOR_HOST=localhost:8085
+
+  auction-service:
+    build:
+      context: .
+      dockerfile: services/auction/Dockerfile
+    ports:
+      - "8081:8080"
+    environment:
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USER=auction_user
+      - DB_PASSWORD=auction_pass
+      - DB_NAME=auction_db
+      - REDIS_HOST=redis:6379
+      - PUBSUB_EMULATOR_HOST=pubsub-emulator:8085
+      - GOOGLE_CLOUD_PROJECT=auction-local
+    depends_on:
+      - postgres
+      - redis
+      - pubsub-emulator
+
+  bid-service:
+    build:
+      context: .
+      dockerfile: services/bid/Dockerfile
+    ports:
+      - "8082:8080"
+    environment:
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USER=auction_user
+      - DB_PASSWORD=auction_pass
+      - DB_NAME=auction_db
+      - REDIS_HOST=redis:6379
+      - PUBSUB_EMULATOR_HOST=pubsub-emulator:8085
+      - GOOGLE_CLOUD_PROJECT=auction-local
+    depends_on:
+      - postgres
+      - redis
+      - pubsub-emulator
+
+  gateway:
+    build:
+      context: .
+      dockerfile: services/gateway/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      - AUCTION_SERVICE_URL=http://auction-service:8080
+      - BID_SERVICE_URL=http://bid-service:8080
+    depends_on:
+      - auction-service
+      - bid-service
+
+volumes:
+  postgres_data:
+  redis_data:
